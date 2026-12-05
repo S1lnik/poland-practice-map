@@ -33,28 +33,35 @@ console.log(`price list: ${Object.keys(min).length} names`);
 // Refresh the stalest gold items first; the rest keep their previous sales.
 const sales = prev.sales || {};
 const queue = NAMES.gold.slice().sort((a, b) => (sales[a]?.t || 0) - (sales[b]?.t || 0)).slice(0, PER_RUN);
-let ok = 0, fail = 0, stop = '';
+let ok = 0, fail = 0, stop = '', streak = 0;
+const why = {}; // failure reasons, e.g. { 429: 30, timeout: 2 }
+const note = k => { why[k] = (why[k] || 0) + 1; };
 async function refresh(name) {
   for (let attempt = 0; attempt < 3 && !stop; attempt++) {
     let r;
     try { r = await get(`https://csfloat.com/api/v1/history/${encodeURIComponent(name)}/sales`); }
-    catch { await sleep(2000); continue; } // timeout or network error
+    catch (e) { note(e.name === 'TimeoutError' ? 'timeout' : 'network'); await sleep(2000); continue; }
     const left = Number(r.headers.get('x-ratelimit-remaining')), reset = Number(r.headers.get('x-ratelimit-reset'));
     if (r.status === 429) {
+      note(429);
       const wait = reset ? reset * 1000 - Date.now() : 10_000;
       if (wait > 60_000) { stop = `rate limited until ${new Date(reset * 1000).toISOString()}`; return; }
       await sleep(Math.max(wait, 2000)); continue;
     }
-    if (!r.ok) break;
+    if (!r.ok) { note(r.status); break; }
     try {
       const j = await r.json();
       sales[name] = { t: Math.floor(Date.now() / 1000), s: j.slice(0, 30).map(x => [+x.item.float_value.toFixed(5), x.price, x.item.paint_index || 0]) };
-    } catch { break; }
+    } catch { note('bad json'); break; }
+    streak = 0;
     if (++ok % 50 === 0) console.log(`sales refreshed ${ok} · ${((Date.now() - started) / 60_000).toFixed(1)} min`);
     if (left <= 3) stop = `rate limit quota used up (resets ${new Date(reset * 1000).toISOString()})`;
     return;
   }
-  if (!stop) fail++;
+  if (stop) return;
+  fail++;
+  // CSFloat sometimes rate-limits without saying when it resets; don't keep knocking for the whole budget
+  if (++streak >= 10) stop = '10 items failed in a row';
 }
 await Promise.all(Array.from({ length: 3 }, async () => {
   while (queue.length && !stop) {
@@ -68,4 +75,5 @@ fs.mkdirSync('out', { recursive: true });
 fs.writeFileSync('out/prices.json', JSON.stringify({ updated: new Date().toISOString(), min, sales }));
 const fresh = Object.values(sales).filter(v => Date.now() / 1000 - v.t < 86_400).length;
 console.log(`sales refreshed ${ok}, failed ${fail}${stop ? ` · stopped early: ${stop}` : ''} · ${Object.keys(sales).length} gold names stored, ${fresh} from the last 24 h`);
+if (Object.keys(why).length) console.log(`failure reasons: ${JSON.stringify(why)}`);
 if (ok === 0 && fail > 0) console.log('::warning::Every sales request failed; publishing the price list with the previous sales.');
